@@ -1,0 +1,34 @@
+{
+  "name": "backpack-tf-socket-relay",
+  "version": "1.0.0",
+  "description": "WebSocket relay service for Backpack.tf API - allows multiple local services to share a single WebSocket connection",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
+    "build": "npm install",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [
+    "websocket",
+    "relay",
+    "backpack.tf",
+    "tf2",
+    "proxy",
+    "socket"
+  ],
+  "author": "TF2 Price DB",
+  "license": "MIT",
+  "dependencies": {
+    "dotenv": "^16.3.1",
+    "express": "^4.18.2",
+    "reconnecting-websocket": "^4.4.0",
+    "ws": "^8.14.2"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}
