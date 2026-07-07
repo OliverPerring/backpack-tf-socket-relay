@@ -18,6 +18,16 @@ class BackpackRelayServer extends EventEmitter {
     // Client management
     this.clients = new Map();
     this.clientIdCounter = 0;
+
+    // Sequenced replay: every upstream frame gets a monotonic seq within this
+    // relay session and is kept in a bounded ring buffer, so clients that
+    // reconnect with ?seq=1&session=<id>&since=<n> can replay what they missed
+    // instead of silently losing events.
+    this.sessionId = `${Date.now().toString(36)}-${process.pid}`;
+    this.seq = 0;
+    this.replayBuffer = []; // { seq, at, message }
+    this.REPLAY_BUFFER_MAX_FRAMES = options.replayBufferMaxFrames || 20000;
+    this.REPLAY_BUFFER_MAX_AGE_MS = options.replayBufferMaxAgeMs || 10 * 60 * 1000;
     
     // Connection state
     this.isConnectedToBackpack = false;
@@ -68,6 +78,12 @@ class BackpackRelayServer extends EventEmitter {
   setupClientWebSocketServer() {
     this.clientWss.on('connection', (ws, req) => {
       const clientId = ++this.clientIdCounter;
+      let requestParams;
+      try {
+        requestParams = new URL(req.url, 'http://localhost').searchParams;
+      } catch (error) {
+        requestParams = new URLSearchParams();
+      }
       const clientInfo = {
         id: clientId,
         ws: ws,
@@ -75,14 +91,17 @@ class BackpackRelayServer extends EventEmitter {
         userAgent: req.headers['user-agent'],
         connectedAt: new Date(),
         isAlive: true,
-        messagesSent: 0
+        messagesSent: 0,
+        // Clients opt into sequenced envelopes; legacy clients keep receiving
+        // raw passthrough frames.
+        sequenced: requestParams.get('seq') === '1'
       };
-      
+
       this.clients.set(clientId, clientInfo);
       this.stats.totalConnections++;
-      
-      logger.info(`📱 Client ${clientId} connected from ${clientInfo.ip}`);
-      
+
+      logger.info(`📱 Client ${clientId} connected from ${clientInfo.ip}${clientInfo.sequenced ? ' (sequenced)' : ''}`);
+
       // Send welcome message with current status
       ws.send(JSON.stringify({
         type: 'relay_status',
@@ -90,13 +109,22 @@ class BackpackRelayServer extends EventEmitter {
         clientId: clientId,
         message: 'Connected to Backpack.tf WebSocket Relay'
       }));
-      
+
       // If already connected to Backpack, send the latest status
       if (this.isConnectedToBackpack) {
         ws.send(JSON.stringify({
           type: 'backpack_connected',
           timestamp: Date.now()
         }));
+      }
+
+      if (clientInfo.sequenced) {
+        ws.send(JSON.stringify({
+          type: 'relay_session',
+          session: this.sessionId,
+          seq: this.seq
+        }));
+        this.replayMissedFrames(clientInfo, requestParams.get('session'), requestParams.get('since'));
       }
       
       // Handle client messages (mostly for heartbeat)
@@ -185,9 +213,9 @@ class BackpackRelayServer extends EventEmitter {
           const message = JSON.parse(event.data);
           this.stats.lastBackpackMessage = Date.now();
           this.stats.messagesRelayed++;
-          
+
           // Relay message to all connected clients
-          this.broadcastToClients(message);
+          this.relayUpstreamMessage(message);
           
           // Log important message types
           if (message.type) {
@@ -282,14 +310,94 @@ class BackpackRelayServer extends EventEmitter {
     logger.info('🔄 Reconnection is handled automatically by ReconnectingWebSocket');
   }
 
-  broadcastToClients(message) {
-    const messageStr = JSON.stringify(message);
+  buildEnvelope(seq, message) {
+    return JSON.stringify({
+      type: 'relay_event',
+      session: this.sessionId,
+      seq: seq,
+      payload: message
+    });
+  }
+
+  pruneReplayBuffer(now = Date.now()) {
+    const minAt = now - this.REPLAY_BUFFER_MAX_AGE_MS;
+    while (
+      this.replayBuffer.length > this.REPLAY_BUFFER_MAX_FRAMES ||
+      (this.replayBuffer.length > 0 && this.replayBuffer[0].at < minAt)
+    ) {
+      this.replayBuffer.shift();
+    }
+  }
+
+  // Upstream backpack.tf frames: assign a sequence number, buffer for replay,
+  // then fan out (envelopes for sequenced clients, raw for legacy clients).
+  relayUpstreamMessage(message) {
+    this.seq++;
+    this.replayBuffer.push({ seq: this.seq, at: Date.now(), message });
+    this.pruneReplayBuffer();
+
+    const rawStr = JSON.stringify(message);
+    const envelopeStr = this.buildEnvelope(this.seq, message);
+    this.broadcastToClients(message, { rawStr, envelopeStr });
+  }
+
+  replayMissedFrames(clientInfo, sessionParam, sinceParam) {
+    const since = Number.parseInt(sinceParam, 10);
+    if (!sessionParam || !Number.isFinite(since) || since < 0) {
+      return;
+    }
+
+    if (sessionParam !== this.sessionId) {
+      // The relay restarted since the client last saw a frame; anything sent
+      // in between is unrecoverable. Tell the client so it can reconcile.
+      clientInfo.ws.send(JSON.stringify({
+        type: 'relay_replay_gap',
+        reason: 'session_changed',
+        session: this.sessionId,
+        currentSeq: this.seq
+      }));
+      return;
+    }
+
+    if (since >= this.seq) {
+      return; // Nothing missed.
+    }
+
+    this.pruneReplayBuffer();
+    const firstBuffered = this.replayBuffer.length > 0 ? this.replayBuffer[0].seq : this.seq + 1;
+    if (firstBuffered > since + 1) {
+      clientInfo.ws.send(JSON.stringify({
+        type: 'relay_replay_gap',
+        reason: 'buffer_exceeded',
+        requestedSince: since,
+        firstAvailableSeq: firstBuffered,
+        currentSeq: this.seq
+      }));
+    }
+
+    let replayed = 0;
+    for (const frame of this.replayBuffer) {
+      if (frame.seq > since) {
+        clientInfo.ws.send(this.buildEnvelope(frame.seq, frame.message));
+        replayed++;
+      }
+    }
+    if (replayed > 0) {
+      logger.info(`📼 Replayed ${replayed} frame(s) to client ${clientInfo.id} (since seq ${since})`);
+    }
+  }
+
+  broadcastToClients(message, prepared = null) {
+    const rawStr = prepared?.rawStr || JSON.stringify(message);
+    const envelopeStr = prepared?.envelopeStr || null;
     let sentCount = 0;
-    
+
     this.clients.forEach((client, clientId) => {
       if (client.ws.readyState === WebSocket.OPEN) {
         try {
-          client.ws.send(messageStr);
+          // Sequenced clients get envelopes for upstream frames; relay control
+          // frames (no envelope prepared) go to everyone as-is.
+          client.ws.send(client.sequenced && envelopeStr ? envelopeStr : rawStr);
           client.messagesSent++;
           sentCount++;
         } catch (error) {
@@ -301,7 +409,7 @@ class BackpackRelayServer extends EventEmitter {
         this.clients.delete(clientId);
       }
     });
-    
+
     if (sentCount > 0) {
       logger.debug(`📡 Broadcasted message to ${sentCount} clients`);
     }
@@ -332,7 +440,10 @@ class BackpackRelayServer extends EventEmitter {
       backpackConnected: this.isConnectedToBackpack,
       connectedClients: this.clients.size,
       uptime: Date.now() - this.stats.startTime,
-      messagesRelayed: this.stats.messagesRelayed
+      messagesRelayed: this.stats.messagesRelayed,
+      session: this.sessionId,
+      currentSeq: this.seq,
+      replayBufferedFrames: this.replayBuffer.length
     };
   }
 
